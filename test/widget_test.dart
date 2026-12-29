@@ -1,4 +1,7 @@
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:studypace/logic/pdf_exporter.dart';
 import 'package:studypace/logic/syllabus_parser.dart';
 import 'package:studypace/models/study_models.dart';
 
@@ -44,5 +47,28 @@ Chapter 3: Revolt of 1857 ... 81
     expect(tasks.fold<int>(0, (s, t) => s + t.pages), 120);
     expect(schedule.days.first.sessions.isNotEmpty, isTrue);
     expect(schedule.days.first.sessions.first.start, '07:00 AM');
+  });
+
+  test('buildRoutinePdfBytes generates valid PDF with Bengali + English text', () async {
+    final plan = StudyPlan(
+      id: 'p2',
+      bookTitle: 'আধুনিক ভারতের ইতিহাস / History',
+      targetDays: 5,
+      hoursPerDay: 2,
+      chapters: [
+        Chapter(id: 'c1', title: 'অধ্যায় ১: মুঘল সাম্রাজ্য', startPage: 1, endPage: 30),
+        Chapter(id: 'c2', title: 'Chapter 2: British Expansion', startPage: 31, endPage: 60),
+      ],
+    );
+    final schedule = buildSchedule(plan, startHour: 7, startMinute: 0);
+    final rawFont = await File('assets/fonts/NotoSansBengali-Regular.ttf').readAsBytes();
+    final pdfBytes = await buildRoutinePdfBytes(
+      plan: plan,
+      schedule: schedule,
+      lang: 'bn',
+      customFontData: ByteData.sublistView(rawFont),
+    );
+    expect(pdfBytes.length, greaterThan(1000));
+    expect(String.fromCharCodes(pdfBytes.sublist(0, 4)), '%PDF');
   });
 }

@@ -186,6 +186,20 @@ class _HomeScreenState extends State<HomeScreen> {
     widget.onPlanChanged();
   }
 
+  void _clearUpload() {
+    setState(() {
+      _fileName = null;
+      _needsKey = false;
+      plan.bookTitle = '';
+      plan.chapters = [];
+      plan.categoryOverride = 'auto';
+      plan.aiUsed = false;
+      plan.completedKeys.clear();
+    });
+    widget.onPlanChanged();
+    _toast(isBn ? 'ফাইল সরানো হয়েছে' : 'Removed — ready to upload another');
+  }
+
   void _openSettings() {
     showSettingsDialog(
       context,
@@ -334,7 +348,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           if (plan.chapters.isNotEmpty) ...[
                             const SizedBox(height: 8),
                             Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                               decoration: BoxDecoration(color: cs.primaryContainer, borderRadius: BorderRadius.circular(10)),
                               child: Row(
                                 children: [
@@ -346,17 +360,31 @@ class _HomeScreenState extends State<HomeScreen> {
                                       style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cs.onPrimaryContainer),
                                     ),
                                   ),
-                                  TextButton(
+                                  IconButton(
+                                    tooltip: isBn ? 'অন্য ছবি আপলোড' : 'Re-upload',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: Icon(Icons.refresh_rounded, size: 18, color: cs.onPrimaryContainer),
+                                    onPressed: _analyzing ? null : _pickFile,
+                                  ),
+                                  IconButton(
+                                    tooltip: isBn ? 'এডিট' : 'Edit',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: Icon(Icons.edit_outlined, size: 18, color: cs.onPrimaryContainer),
                                     onPressed: () => showChapterEditorSheet(context, lang: widget.lang, plan: plan, onChanged: () { setState(() {}); widget.onPlanChanged(); }),
-                                    child: Text(isBn ? 'এডিট' : 'Edit'),
+                                  ),
+                                  IconButton(
+                                    tooltip: isBn ? 'সরান' : 'Remove',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(Icons.close_rounded, size: 18, color: Colors.redAccent),
+                                    onPressed: _clearUpload,
                                   ),
                                 ],
                               ),
                             ),
-                          ] else if (_needsKey) ...[
+                          ] else if (_needsKey || _fileName != null) ...[
                             const SizedBox(height: 8),
                             Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                               decoration: BoxDecoration(
                                 color: Colors.amber.withValues(alpha: 0.16),
                                 borderRadius: BorderRadius.circular(10),
@@ -366,11 +394,28 @@ class _HomeScreenState extends State<HomeScreen> {
                                 children: [
                                   Expanded(
                                     child: Text(
-                                      isBn ? 'AI ছবির জন্য API Key দিন' : 'Add Gemini API key for AI scan',
+                                      _needsKey
+                                          ? (isBn ? 'AI ছবির জন্য API Key দিন' : 'Add Gemini API key for AI scan')
+                                          : (_fileName ?? ''),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                                     ),
                                   ),
-                                  TextButton(onPressed: _openSettings, child: Text(isBn ? 'Key দিন' : 'Add Key')),
+                                  if (_needsKey)
+                                    TextButton(onPressed: _openSettings, child: Text(isBn ? 'Key' : 'Key')),
+                                  IconButton(
+                                    tooltip: isBn ? 'অন্য ছবি আপলোড' : 'Re-upload',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                                    onPressed: _analyzing ? null : _pickFile,
+                                  ),
+                                  IconButton(
+                                    tooltip: isBn ? 'সরান' : 'Remove',
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(Icons.close_rounded, size: 18, color: Colors.redAccent),
+                                    onPressed: _clearUpload,
+                                  ),
                                 ],
                               ),
                             ),

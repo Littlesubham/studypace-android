@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
+import '../logic/pdf_exporter.dart';
 import '../logic/syllabus_parser.dart';
 import '../models/study_models.dart';
 import '../widgets/dialogs.dart';
@@ -27,9 +27,25 @@ class TimelineScreen extends StatefulWidget {
 
 class _TimelineScreenState extends State<TimelineScreen> {
   String _filter = 'all';
+  bool _exportingPdf = false;
 
   StudyPlan get plan => widget.plan;
   bool get isBn => widget.lang == 'bn';
+
+  Future<void> _exportPdf(BuiltSchedule schedule) async {
+    setState(() => _exportingPdf = true);
+    try {
+      await exportAndSharePdf(plan: plan, schedule: schedule, lang: widget.lang);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('PDF error: $e'), behavior: SnackBarBehavior.floating),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _exportingPdf = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -64,21 +80,18 @@ class _TimelineScreenState extends State<TimelineScreen> {
             onPressed: () => showChapterEditorSheet(context, lang: widget.lang, plan: plan, onChanged: () { setState(() {}); widget.onPlanChanged(); }),
           ),
           IconButton(
+            tooltip: 'PDF',
+            icon: _exportingPdf
+                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.picture_as_pdf_outlined),
+            onPressed: _exportingPdf ? null : () => _exportPdf(schedule),
+          ),
+          IconButton(
             tooltip: isBn ? 'সেভ' : 'Save',
             icon: const Icon(Icons.bookmark_add_outlined),
             onPressed: () {
               widget.onSavePlan();
               ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(isBn ? 'সেভ হয়েছে!' : 'Saved!'), behavior: SnackBarBehavior.floating));
-            },
-          ),
-          IconButton(
-            tooltip: isBn ? 'কপি' : 'Copy',
-            icon: const Icon(Icons.copy_rounded),
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: buildShareText(plan, schedule, widget.lang)));
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(isBn ? 'কপি হয়েছে!' : 'Copied!'), behavior: SnackBarBehavior.floating));
-              }
             },
           ),
           IconButton(
