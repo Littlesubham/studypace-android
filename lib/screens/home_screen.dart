@@ -111,7 +111,22 @@ class _HomeScreenState extends State<HomeScreen> {
             _toast(isBn ? 'AI ছবি পড়তে Settings-এ Gemini API Key দিন' : 'Add Gemini API key in Settings to scan photos.');
           }
         } catch (e) {
-          _toast('AI error: $e');
+          if (mounted) {
+            showDialog<void>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: Text(isBn ? 'AI ছবি পড়তে পারেনি' : 'AI Scan Error'),
+                content: SelectableText(e.toString()),
+                actions: [
+                  TextButton(
+                    onPressed: () { Navigator.of(ctx).pop(); _openSettings(); },
+                    child: Text(isBn ? 'Key চেক করুন' : 'Check Key'),
+                  ),
+                  FilledButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('OK')),
+                ],
+              ),
+            );
+          }
         } finally {
           if (mounted) setState(() => _analyzing = false);
         }
