@@ -1,7 +1,7 @@
 import 'dart:convert';
-import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import '../logic/ai_service.dart';
 import '../logic/syllabus_parser.dart';
 import '../models/study_models.dart';
 import '../widgets/dialogs.dart';
@@ -11,6 +11,13 @@ class HomeScreen extends StatefulWidget {
     super.key,
     required this.plan,
     required this.savedPlans,
+    required this.lang,
+    required this.isDark,
+    required this.apiKey,
+    required this.startTime,
+    required this.onToggleLang,
+    required this.onToggleTheme,
+    required this.onSaveSettings,
     required this.onPlanChanged,
     required this.onOpenTimeline,
     required this.onLoadSaved,
@@ -19,6 +26,13 @@ class HomeScreen extends StatefulWidget {
 
   final StudyPlan plan;
   final List<StudyPlan> savedPlans;
+  final String lang;
+  final bool isDark;
+  final String apiKey;
+  final TimeOfDay startTime;
+  final VoidCallback onToggleLang;
+  final VoidCallback onToggleTheme;
+  final void Function(String key, TimeOfDay time) onSaveSettings;
   final VoidCallback onPlanChanged;
   final VoidCallback onOpenTimeline;
   final ValueChanged<StudyPlan> onLoadSaved;
@@ -29,53 +43,77 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  Uint8List? _imagePreview;
-  String? _pickedFileName;
+  bool _analyzing = false;
+  bool _needsKey = false;
+  String? _fileName;
 
   StudyPlan get plan => widget.plan;
+  bool get isBn => widget.lang == 'bn';
 
   Future<void> _pickFile() async {
     try {
       final file = await FilePicker.pickFile(
         type: FileType.custom,
-        allowedExtensions: ['txt', 'md', 'csv', 'json', 'pdf', 'png', 'jpg', 'jpeg', 'webp'],
+        allowedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf', 'txt', 'md', 'csv', 'json'],
       );
       if (file == null) return;
+
       final bytes = await file.readAsBytes();
       final ext = (file.extension ?? '').toLowerCase();
       final baseTitle = file.name.replaceAll(RegExp(r'\.[^.]+$'), '').replaceAll(RegExp(r'[_-]+'), ' ').trim();
+      final isImg = ['png', 'jpg', 'jpeg', 'webp'].contains(ext);
+      final isPdf = ext == 'pdf';
 
-      if (['png', 'jpg', 'jpeg', 'webp'].contains(ext)) {
-        setState(() {
-          _imagePreview = bytes;
-          _pickedFileName = file.name;
-          if (plan.bookTitle.isEmpty) plan.bookTitle = baseTitle;
-        });
-        widget.onPlanChanged();
-        if (mounted) {
-          _toast('ছবি লোড হয়েছে — "এডিট" দিয়ে অধ্যায় ও পৃষ্ঠা যোগ করুন');
-        }
-        return;
-      }
+      setState(() {
+        _fileName = file.name;
+        _needsKey = false;
+      });
 
-      if (ext == 'pdf') {
-        final extracted = extractPrintablePdfText(bytes);
-        final parsed = parseSyllabusText(extracted);
-        setState(() {
-          _imagePreview = null;
-          _pickedFileName = file.name;
-          plan.bookTitle = baseTitle;
-          plan.categoryOverride = 'auto';
-          if (parsed.isNotEmpty) {
-            plan.chapters = parsed;
-            plan.completedKeys.clear();
+      if (isImg || isPdf) {
+        if (isPdf) {
+          final txt = extractPrintablePdfText(bytes);
+          final localParsed = parseSyllabusText(txt);
+          if (localParsed.isNotEmpty) {
+            setState(() {
+              plan.bookTitle = baseTitle;
+              plan.chapters = localParsed;
+              plan.aiUsed = false;
+              plan.categoryOverride = 'auto';
+              plan.completedKeys.clear();
+            });
+            widget.onPlanChanged();
+            _toast(isBn ? '✓ ${localParsed.length}টি অধ্যায় পাওয়া গেছে' : '✓ ${localParsed.length} chapters detected');
+            return;
           }
-        });
-        widget.onPlanChanged();
-        if (mounted) {
-          _toast(parsed.isNotEmpty
-              ? 'PDF থেকে ${parsed.length}টি অধ্যায় পাওয়া গেছে!'
-              : 'PDF লোড হয়েছে — স্ক্যান করা হলে "এডিট" দিয়ে অধ্যায় লিখুন');
+        }
+
+        // AI Vision API detection for photos and scanned PDFs
+        setState(() => _analyzing = true);
+        final mime = isPdf ? 'application/pdf' : (ext == 'png' ? 'image/png' : ext == 'webp' ? 'image/webp' : 'image/jpeg');
+        try {
+          final res = await detectChaptersWithGemini(bytes: bytes, mimeType: mime, userApiKey: widget.apiKey);
+          if (res.chapters.isNotEmpty) {
+            setState(() {
+              plan.bookTitle = res.bookTitle.isNotEmpty ? res.bookTitle : baseTitle;
+              plan.categoryOverride = res.category.id;
+              plan.chapters = res.chapters;
+              plan.aiUsed = true;
+              plan.completedKeys.clear();
+            });
+            widget.onPlanChanged();
+            _toast(isBn ? '✓ AI ${res.chapters.length}টি অধ্যায় শনাক্ত করেছে' : '✓ AI detected ${res.chapters.length} chapters');
+          } else {
+            _toast(isBn ? 'অধ্যায় পাওয়া যায়নি' : 'No chapters found in image.');
+          }
+        } on MissingApiKeyException {
+          setState(() => _needsKey = true);
+          if (mounted) {
+            _toast(isBn ? 'AI ছবি পড়তে Settings-এ Gemini API Key দিন' : 'Add Gemini API key in Settings to scan photos.');
+          }
+        } catch (e) {
+          _toast('AI error: $e');
+        } finally {
+          if (mounted) setState(() => _analyzing = false);
         }
         return;
       }
@@ -86,18 +124,16 @@ class _HomeScreenState extends State<HomeScreen> {
         if (decoded is Map<String, dynamic>) {
           final loaded = StudyPlan.fromJson(decoded);
           setState(() {
-            _imagePreview = null;
-            _pickedFileName = file.name;
             plan.bookTitle = loaded.bookTitle.isEmpty ? baseTitle : loaded.bookTitle;
             plan.chapters = loaded.chapters;
             plan.hoursPerDay = loaded.hoursPerDay;
             plan.targetDays = loaded.targetDays;
             plan.priority = loaded.priority;
-            plan.categoryOverride = 'auto';
+            plan.aiUsed = false;
             plan.completedKeys.clear();
           });
           widget.onPlanChanged();
-          if (mounted) _toast('JSON প্ল্যান লোড হয়েছে!');
+          _toast(isBn ? '✓ প্ল্যান লোড হয়েছে' : '✓ Plan loaded');
           return;
         }
       }
@@ -105,62 +141,44 @@ class _HomeScreenState extends State<HomeScreen> {
       final parsed = parseSyllabusText(text);
       if (parsed.isNotEmpty) {
         setState(() {
-          _imagePreview = null;
-          _pickedFileName = file.name;
           plan.bookTitle = baseTitle;
           plan.categoryOverride = 'auto';
           plan.chapters = parsed;
+          plan.aiUsed = false;
           plan.completedKeys.clear();
         });
         widget.onPlanChanged();
-        if (mounted) _toast('${parsed.length}টি অধ্যায় অটো-ডিটেক্ট হয়েছে!');
-      } else if (mounted) {
-        _toast('পৃষ্ঠা নম্বর পাওয়া যায়নি — "টেক্সট পেস্ট" ব্যবহার করুন');
+        _toast(isBn ? '✓ ${parsed.length}টি অধ্যায় পাওয়া গেছে' : '✓ ${parsed.length} chapters detected');
+      } else {
+        _toast(isBn ? 'পৃষ্ঠা নম্বর পাওয়া যায়নি' : 'No page numbers detected.');
       }
     } catch (e) {
-      if (mounted) _toast('ফাইল পড়া যায়নি: $e');
+      if (mounted) _toast('$e');
     }
   }
 
-  Future<void> _pasteText() async {
-    final parsed = await showPasteTocSheet(context);
-    if (parsed == null) return;
-    if (parsed.isEmpty) {
-      _toast('অধ্যায় ও পৃষ্ঠা নম্বর লিখুন (যেমন: অধ্যায় ১: ভেক্টর 1-24)');
-      return;
-    }
+  Future<void> _openPaste() async {
+    final parsed = await showPasteTocSheet(context, widget.lang);
+    if (parsed == null || parsed.isEmpty) return;
     setState(() {
-      _imagePreview = null;
-      _pickedFileName = null;
+      _needsKey = false;
       plan.chapters = parsed;
+      plan.aiUsed = false;
       plan.categoryOverride = 'auto';
-      if (plan.bookTitle.isEmpty) {
-        plan.bookTitle = parsed.first.title.length > 32
-            ? parsed.first.title.substring(0, 32)
-            : parsed.first.title;
-      }
+      if (plan.bookTitle.isEmpty) plan.bookTitle = parsed.first.title;
       plan.completedKeys.clear();
     });
     widget.onPlanChanged();
-    _toast('${parsed.length}টি অধ্যায় পাওয়া গেছে!');
   }
 
-  void _loadSample(String key) {
-    final sample = createSamplePlan(key);
-    setState(() {
-      _imagePreview = null;
-      _pickedFileName = null;
-      plan.id = sample.id;
-      plan.bookTitle = sample.bookTitle;
-      plan.categoryOverride = 'auto';
-      plan.chapters = sample.chapters;
-      plan.hoursPerDay = sample.hoursPerDay;
-      plan.targetDays = sample.targetDays;
-      plan.priority = sample.priority;
-      plan.completedKeys.clear();
-    });
-    widget.onPlanChanged();
-    _toast('${sample.bookTitle} লোড হয়েছে');
+  void _openSettings() {
+    showSettingsDialog(
+      context,
+      lang: widget.lang,
+      apiKey: widget.apiKey,
+      startTime: widget.startTime,
+      onSave: widget.onSaveSettings,
+    );
   }
 
   void _toast(String msg) {
@@ -173,61 +191,66 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final schedule = buildSchedule(plan);
+    final totalPages = plan.chapters.fold<int>(0, (s, c) => s + c.pages);
 
     return Scaffold(
       appBar: AppBar(
-        title: const Row(
-          children: [
-            Icon(Icons.menu_book_rounded, size: 22),
-            SizedBox(width: 8),
-            Text('StudyPace', style: TextStyle(fontWeight: FontWeight.bold)),
-          ],
-        ),
+        title: const Text('StudyPace', style: TextStyle(fontWeight: FontWeight.bold)),
         actions: [
+          TextButton(
+            onPressed: widget.onToggleLang,
+            child: Text(isBn ? 'EN' : 'বাংলা', style: const TextStyle(fontWeight: FontWeight.bold)),
+          ),
           IconButton(
-            tooltip: 'ফোকাস টাইমার',
-            icon: const Icon(Icons.timer_outlined),
-            onPressed: () => showFocusTimerDialog(context),
+            tooltip: isBn ? 'থিম বদলান' : 'Toggle theme',
+            icon: Icon(widget.isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined),
+            onPressed: widget.onToggleTheme,
+          ),
+          IconButton(
+            tooltip: isBn ? 'সেটিংস' : 'Settings',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: _openSettings,
           ),
           Badge(
             isLabelVisible: widget.savedPlans.isNotEmpty,
             label: Text('${widget.savedPlans.length}'),
             child: IconButton(
-              tooltip: 'সেভ করা প্ল্যান',
+              tooltip: isBn ? 'সেভ করা প্ল্যান' : 'Saved plans',
               icon: const Icon(Icons.bookmarks_outlined),
               onPressed: () => showSavedPlansSheet(
                 context,
+                lang: widget.lang,
                 saved: widget.savedPlans,
                 onLoad: widget.onLoadSaved,
                 onDelete: widget.onDeleteSaved,
               ),
             ),
           ),
-          const SizedBox(width: 4),
         ],
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
-          child: Center(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 560),
+              constraints: const BoxConstraints(maxWidth: 480),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(
-                    'সহজ স্টাডি রুটিন বানান',
+                    isBn ? 'সহজ স্টাডি রুটিন' : 'Simple Study Routine',
                     textAlign: TextAlign.center,
                     style: tt.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'Upload your Table of Contents, pick daily hours & target days.',
+                    isBn
+                        ? 'সূচিপত্র আপলোড করুন, সময় ও দিন দিন — রুটিন তৈরি হবে।'
+                        : 'Upload a Table of Contents, pick hours & days.',
                     textAlign: TextAlign.center,
                     style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                   ),
-                  const SizedBox(height: 18),
+                  const SizedBox(height: 20),
 
                   Card(
                     elevation: 0,
@@ -240,20 +263,18 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          // OPTION 1: Upload Table of Contents
+                          // 1. Upload TOC (minimal status pill only — no full data dump!)
                           Row(
                             children: [
-                              _StepBadge(numText: '১', color: cs.primary, onColor: cs.onPrimary),
+                              _BadgeNum('1', cs.primary, cs.onPrimary),
                               const SizedBox(width: 8),
-                              const Expanded(
-                                child: Text('সূচিপত্র আপলোড করুন', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
-                              ),
-                              TextButton(onPressed: _pasteText, child: const Text('পেস্ট করুন')),
+                              Expanded(child: Text(isBn ? 'সূচিপত্র আপলোড করুন' : 'Upload Table of Contents', style: const TextStyle(fontWeight: FontWeight.w600))),
+                              TextButton(onPressed: _openPaste, child: Text(isBn ? 'পেস্ট' : 'Paste')),
                             ],
                           ),
-                          const SizedBox(height: 8),
+                          const SizedBox(height: 6),
                           InkWell(
-                            onTap: _pickFile,
+                            onTap: _analyzing ? null : _pickFile,
                             borderRadius: BorderRadius.circular(14),
                             child: Container(
                               padding: const EdgeInsets.all(14),
@@ -267,7 +288,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                   CircleAvatar(
                                     backgroundColor: cs.primaryContainer,
                                     foregroundColor: cs.onPrimaryContainer,
-                                    child: const Icon(Icons.upload_file_rounded),
+                                    child: _analyzing
+                                        ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                                        : const Icon(Icons.upload_file_rounded),
                                   ),
                                   const SizedBox(width: 12),
                                   Expanded(
@@ -275,251 +298,142 @@ class _HomeScreenState extends State<HomeScreen> {
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
                                         Text(
-                                          plan.bookTitle.isNotEmpty
-                                              ? plan.bookTitle
-                                              : (_pickedFileName ?? 'ফাইল বা ছবি নির্বাচন করুন'),
+                                          _analyzing
+                                              ? (isBn ? 'AI দিয়ে ছবি পড়া হচ্ছে...' : 'Reading photo with AI...')
+                                              : (_fileName ?? (isBn ? 'ছবি, PDF বা টেক্সট ফাইল' : 'Photo, PDF, or text file')),
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: const TextStyle(fontWeight: FontWeight.w600),
                                         ),
                                         Text(
-                                          'TXT, CSV, MD, PDF, PNG/JPG',
+                                          isBn ? 'AI ছবি থেকে অধ্যায় শনাক্ত করে' : 'AI detects chapters & pages from photos',
                                           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                                         ),
                                       ],
                                     ),
                                   ),
-                                  const Icon(Icons.chevron_right_rounded),
                                 ],
                               ),
                             ),
                           ),
-                          if (_imagePreview != null) ...[
-                            const SizedBox(height: 10),
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(12),
-                              child: Image.memory(_imagePreview!, height: 150, fit: BoxFit.cover),
-                            ),
-                          ],
                           if (plan.chapters.isNotEmpty) ...[
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 8),
                             Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                              decoration: BoxDecoration(
-                                color: cs.surfaceContainerLow,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Wrap(
-                                alignment: WrapAlignment.spaceBetween,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                spacing: 8,
-                                runSpacing: 6,
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                              decoration: BoxDecoration(color: cs.primaryContainer, borderRadius: BorderRadius.circular(10)),
+                              child: Row(
                                 children: [
-                                  Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Chip(
-                                        visualDensity: VisualDensity.compact,
-                                        backgroundColor: cs.primaryContainer,
-                                        side: BorderSide.none,
-                                        label: Text('${schedule.category.icon} ${schedule.category.label}', style: TextStyle(fontSize: 12, color: cs.onPrimaryContainer, fontWeight: FontWeight.w600)),
-                                      ),
-                                      const SizedBox(width: 6),
-                                      Text('${plan.chapters.length} অধ্যায় · ${schedule.totalPages} পৃ.', style: tt.bodySmall),
-                                    ],
+                                  Expanded(
+                                    child: Text(
+                                      isBn
+                                          ? '✓ ${plan.chapters.length}টি অধ্যায় · $totalPages পৃ.${plan.aiUsed ? ' (AI)' : ''}'
+                                          : '✓ ${plan.chapters.length} chapters · $totalPages pgs${plan.aiUsed ? ' (AI)' : ''}',
+                                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cs.onPrimaryContainer),
+                                    ),
                                   ),
-                                  Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      DropdownButton<String>(
-                                        value: plan.categoryOverride,
-                                        isDense: true,
-                                        underline: const SizedBox.shrink(),
-                                        style: tt.bodySmall?.copyWith(color: cs.onSurface),
-                                        items: [
-                                          const DropdownMenuItem(value: 'auto', child: Text('অটো')),
-                                          ...StudyCategory.values.map(
-                                            (c) => DropdownMenuItem(value: c.id, child: Text(c.label)),
-                                          ),
-                                        ],
-                                        onChanged: (v) {
-                                          if (v == null) return;
-                                          setState(() => plan.categoryOverride = v);
-                                          widget.onPlanChanged();
-                                        },
-                                      ),
-                                      TextButton(
-                                        onPressed: () => showChapterEditorSheet(
-                                          context,
-                                          plan: plan,
-                                          onChanged: () {
-                                            setState(() {});
-                                            widget.onPlanChanged();
-                                          },
-                                        ),
-                                        child: const Text('এডিট'),
-                                      ),
-                                    ],
+                                  TextButton(
+                                    onPressed: () => showChapterEditorSheet(context, lang: widget.lang, plan: plan, onChanged: () { setState(() {}); widget.onPlanChanged(); }),
+                                    child: Text(isBn ? 'এডিট' : 'Edit'),
                                   ),
                                 ],
                               ),
                             ),
-                          ],
-                          const SizedBox(height: 10),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 4,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Text('উদাহরণ:', style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-                              ActionChip(label: const Text('ইতিহাস'), visualDensity: VisualDensity.compact, onPressed: () => _loadSample('history')),
-                              ActionChip(label: const Text('ভূগোল'), visualDensity: VisualDensity.compact, onPressed: () => _loadSample('geography')),
-                              ActionChip(label: const Text('পদার্থবিজ্ঞান'), visualDensity: VisualDensity.compact, onPressed: () => _loadSample('science')),
-                            ],
-                          ),
-
-                          const Divider(height: 28),
-
-                          // OPTION 2: Hours per day
-                          Row(
-                            children: [
-                              _StepBadge(numText: '২', color: cs.primary, onColor: cs.onPrimary),
-                              const SizedBox(width: 8),
-                              const Expanded(
-                                child: Text('প্রতিদিন কত ঘণ্টা পড়বেন?', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
-                              ),
-                              Text('${plan.hoursPerDay} ঘ.', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: cs.primary)),
-                            ],
-                          ),
-                          Slider(
-                            value: plan.hoursPerDay.clamp(0.5, 10.0),
-                            min: 0.5,
-                            max: 10.0,
-                            divisions: 19,
-                            label: '${plan.hoursPerDay} ঘ.',
-                            onChanged: (v) {
-                              setState(() => plan.hoursPerDay = v);
-                              widget.onPlanChanged();
-                            },
-                          ),
-                          Wrap(
-                            spacing: 8,
-                            children: [1.0, 2.0, 3.0, 4.0].map((hr) {
-                              final selected = plan.hoursPerDay == hr;
-                              return ChoiceChip(
-                                label: Text('${hr.toInt()}h'),
-                                visualDensity: VisualDensity.compact,
-                                selected: selected,
-                                onSelected: (_) {
-                                  setState(() => plan.hoursPerDay = hr);
-                                  widget.onPlanChanged();
-                                },
-                              );
-                            }).toList(),
-                          ),
-
-                          const Divider(height: 28),
-
-                          // OPTION 3: Total Days
-                          Row(
-                            children: [
-                              _StepBadge(numText: '৩', color: cs.primary, onColor: cs.onPrimary),
-                              const SizedBox(width: 8),
-                              const Expanded(
-                                child: Text('কত দিনে শেষ করবেন?', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
-                              ),
-                              Text('${plan.targetDays} দিন', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: cs.primary)),
-                            ],
-                          ),
-                          Slider(
-                            value: plan.targetDays.clamp(3, 90).toDouble(),
-                            min: 3,
-                            max: 90,
-                            divisions: 87,
-                            label: '${plan.targetDays} দিন',
-                            onChanged: (v) {
-                              setState(() => plan.targetDays = v.round());
-                              widget.onPlanChanged();
-                            },
-                          ),
-                          const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              Text('প্রায়োরিটি:', style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: SegmentedButton<StudyPriority>(
-                                  showSelectedIcon: false,
-                                  style: ButtonStyle(
-                                    visualDensity: VisualDensity.compact,
-                                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                  ),
-                                  segments: const [
-                                    ButtonSegment(value: StudyPriority.high, label: Text('উচ্চ')),
-                                    ButtonSegment(value: StudyPriority.medium, label: Text('মাঝারি')),
-                                    ButtonSegment(value: StudyPriority.low, label: Text('কম')),
-                                  ],
-                                  selected: {plan.priority},
-                                  onSelectionChanged: (s) {
-                                    setState(() => plan.priority = s.first);
-                                    widget.onPlanChanged();
-                                  },
-                                ),
-                              ),
-                            ],
-                          ),
-
-                          if (schedule.totalPages > 0) ...[
-                            const SizedBox(height: 16),
+                          ] else if (_needsKey) ...[
+                            const SizedBox(height: 8),
                             Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                               decoration: BoxDecoration(
-                                color: schedule.isTight
-                                    ? Colors.amber.withValues(alpha: 0.14)
-                                    : cs.surfaceContainerLow,
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: schedule.isTight ? Colors.amber.shade700 : cs.outlineVariant,
-                                ),
+                                color: Colors.amber.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: Colors.amber.shade700),
                               ),
                               child: Row(
                                 children: [
                                   Expanded(
                                     child: Text(
-                                      schedule.isTight
-                                          ? 'গড়ে ~${schedule.avgPagesPerDay.ceil()} পৃ./দিন (${formatDurationBn(schedule.avgMinutesPerDay.round())}) লাগবে।'
-                                          : 'গড়ে ~${schedule.avgPagesPerDay.round().clamp(1, 999)} পৃ./দিন · শেষ হবে ${formatDateBn(schedule.endDate)}',
-                                      style: tt.bodySmall,
+                                      isBn ? 'AI ছবির জন্য API Key দিন' : 'Add Gemini API key for AI scan',
+                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                                     ),
                                   ),
-                                  if (schedule.isTight)
-                                    TextButton(
-                                      onPressed: () {
-                                        setState(() => plan.targetDays = schedule.suggestedDays);
-                                        widget.onPlanChanged();
-                                      },
-                                      child: Text('${schedule.suggestedDays} দিন'),
-                                    ),
+                                  TextButton(onPressed: _openSettings, child: Text(isBn ? 'Key দিন' : 'Add Key')),
                                 ],
                               ),
                             ),
                           ],
 
+                          const Divider(height: 28),
+
+                          // 2. Hours per day
+                          Row(
+                            children: [
+                              _BadgeNum('2', cs.primary, cs.onPrimary),
+                              const SizedBox(width: 8),
+                              Expanded(child: Text(isBn ? 'প্রতিদিন কত ঘণ্টা পড়বেন' : 'Hours per day', style: const TextStyle(fontWeight: FontWeight.w600))),
+                              Text('${plan.hoursPerDay}${isBn ? ' ঘ.' : 'h'}', style: TextStyle(fontWeight: FontWeight.bold, color: cs.primary)),
+                            ],
+                          ),
+                          Slider(
+                            value: plan.hoursPerDay.clamp(0.5, 10.0),
+                            min: 0.5, max: 10.0, divisions: 19,
+                            onChanged: (v) { setState(() => plan.hoursPerDay = v); widget.onPlanChanged(); },
+                          ),
+                          Wrap(
+                            spacing: 6,
+                            children: [1.0, 2.0, 3.0, 4.0].map((hr) => ChoiceChip(
+                              label: Text('${hr.toInt()}h'),
+                              visualDensity: VisualDensity.compact,
+                              selected: plan.hoursPerDay == hr,
+                              onSelected: (_) { setState(() => plan.hoursPerDay = hr); widget.onPlanChanged(); },
+                            )).toList(),
+                          ),
+
+                          const Divider(height: 28),
+
+                          // 3. Days to complete
+                          Row(
+                            children: [
+                              _BadgeNum('3', cs.primary, cs.onPrimary),
+                              const SizedBox(width: 8),
+                              Expanded(child: Text(isBn ? 'কত দিনে শেষ করবেন' : 'Days to complete', style: const TextStyle(fontWeight: FontWeight.w600))),
+                              Text('${plan.targetDays} ${isBn ? 'দিন' : 'days'}', style: TextStyle(fontWeight: FontWeight.bold, color: cs.primary)),
+                            ],
+                          ),
+                          Slider(
+                            value: plan.targetDays.clamp(3, 90).toDouble(),
+                            min: 3, max: 90, divisions: 87,
+                            onChanged: (v) { setState(() => plan.targetDays = v.round()); widget.onPlanChanged(); },
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              Text(isBn ? 'প্রায়োরিটি' : 'Priority', style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: SegmentedButton<StudyPriority>(
+                                  showSelectedIcon: false,
+                                  style: const ButtonStyle(visualDensity: VisualDensity.compact, tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                                  segments: [
+                                    ButtonSegment(value: StudyPriority.high, label: Text(isBn ? 'উচ্চ' : 'High')),
+                                    ButtonSegment(value: StudyPriority.medium, label: Text(isBn ? 'মাঝারি' : 'Med')),
+                                    ButtonSegment(value: StudyPriority.low, label: Text(isBn ? 'কম' : 'Low')),
+                                  ],
+                                  selected: {plan.priority},
+                                  onSelectionChanged: (s) { setState(() => plan.priority = s.first); widget.onPlanChanged(); },
+                                ),
+                              ),
+                            ],
+                          ),
                           const SizedBox(height: 18),
-                          FilledButton.icon(
+                          FilledButton(
                             onPressed: () {
                               if (plan.chapters.isEmpty) {
-                                _toast('প্রথমে সূচিপত্র আপলোড বা একটি উদাহরণ সিলেক্ট করুন');
+                                _toast(isBn ? 'প্রথমে সূচিপত্র আপলোড বা পেস্ট করুন' : 'Upload or paste a Table of Contents first.');
                                 return;
                               }
                               widget.onOpenTimeline();
                             },
-                            style: FilledButton.styleFrom(
-                              minimumSize: const Size.fromHeight(50),
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                            ),
-                            icon: const Icon(Icons.arrow_forward_rounded),
-                            label: const Text('রুটিন তৈরি করুন / Generate Routine', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+                            child: Text(isBn ? 'রুটিন তৈরি করুন →' : 'Generate Routine →', style: const TextStyle(fontWeight: FontWeight.w600)),
                           ),
                         ],
                       ),
@@ -535,20 +449,18 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-class _StepBadge extends StatelessWidget {
-  const _StepBadge({required this.numText, required this.color, required this.onColor});
-  final String numText;
-  final Color color;
-  final Color onColor;
+class _BadgeNum extends StatelessWidget {
+  const _BadgeNum(this.text, this.bg, this.fg);
+  final String text;
+  final Color bg;
+  final Color fg;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 24,
-      height: 24,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-      child: Text(numText, style: TextStyle(color: onColor, fontSize: 12, fontWeight: FontWeight.bold)),
+      width: 24, height: 24, alignment: Alignment.center,
+      decoration: BoxDecoration(color: bg, shape: BoxShape.circle),
+      child: Text(text, style: TextStyle(color: fg, fontSize: 12, fontWeight: FontWeight.bold)),
     );
   }
 }
